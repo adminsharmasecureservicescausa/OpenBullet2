@@ -1,6 +1,10 @@
-﻿using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Newtonsoft.Json;
 using OpenBullet2.Core.Entities;
+using OpenBullet2.Core.Helpers;
 using OpenBullet2.Core.Models.Data;
 using OpenBullet2.Core.Models.Jobs;
 using OpenBullet2.Core.Repositories;
@@ -12,31 +16,45 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
-namespace OpenBullet2.Core.Services
+namespace OpenBullet2.Core.Services;
+
+/// <summary>
+/// Manages multiple jobs.
+/// </summary>
+public class JobManagerService : IDisposable
 {
     /// <summary>
-    /// Manages multiple jobs.
+    /// The list of all created jobs.
     /// </summary>
-    public class JobManagerService : IDisposable
+    public IEnumerable<Job> Jobs => _jobs;
+    private readonly List<Job> _jobs = [];
+
+    private readonly SemaphoreSlim _jobSemaphore = new(1, 1);
+    private readonly SemaphoreSlim _recordSemaphore = new(1, 1);
+    private readonly IServiceScopeFactory _scopeFactory;
+    private readonly ILogger<JobManagerService> _logger;
+
+    public JobManagerService(
+        IServiceScopeFactory scopeFactory,
+        JobFactoryService jobFactory,
+        ILogger<JobManagerService>? logger = null)
     {
-        /// <summary>
-        /// The list of all created jobs.
-        /// </summary>
-        public IEnumerable<Job> Jobs => jobs;
-        private readonly List<Job> jobs = new();
+        _logger = logger ?? NullLogger<JobManagerService>.Instance;
+        using var scope = scopeFactory.CreateScope();
+        var jobRepo = scope.ServiceProvider.GetRequiredService<IJobRepository>();
 
-        private readonly SemaphoreSlim jobSemaphore = new(1, 1);
-        private readonly SemaphoreSlim recordSemaphore = new(1, 1);
-        private readonly IJobRepository jobRepo;
-        private readonly IRecordRepository recordRepo;
+        // Restore jobs from the database
+        var entities = jobRepo.GetAll().Include(j => j.Owner).ToList();
+        var jsonSettings = new JsonSerializerSettings { TypeNameHandling = TypeNameHandling.Auto };
 
-        public JobManagerService(IJobRepository jobRepo, JobFactoryService jobFactory, IRecordRepository recordRepo)
+        foreach (var entity in entities)
         {
-            // Restore jobs from the database
-            var entities = jobRepo.GetAll().Include(j => j.Owner).ToList();
-            var jsonSettings = new JsonSerializerSettings { TypeNameHandling = TypeNameHandling.Auto };
+            if (string.IsNullOrEmpty(entity.JobOptions))
+            {
+                continue;
+            }
 
-            foreach (var entity in entities)
+            try
             {
                 // Convert old namespaces to support old databases
                 if (entity.JobOptions.Contains("OpenBullet2.Models") || entity.JobOptions.Contains(", OpenBullet2\""))
@@ -45,192 +63,281 @@ namespace OpenBullet2.Core.Services
                         .Replace("OpenBullet2.Models", "OpenBullet2.Core.Models")
                         .Replace(", OpenBullet2\"", ", OpenBullet2.Core\"");
 
-                    jobRepo.Update(entity).Wait();
+                    jobRepo.UpdateAsync(entity).Wait();
                 }
 
-                var options = JsonConvert.DeserializeObject<JobOptionsWrapper>(entity.JobOptions, jsonSettings).Options;
-                var job = jobFactory.FromOptions(entity.Id, entity.Owner == null ? 0 : entity.Owner.Id, options);
+                var wrapper = JsonConvert.DeserializeObject<JobOptionsWrapper>(entity.JobOptions, jsonSettings);
+                if (wrapper?.Options is null)
+                {
+                    continue;
+                }
+
+                var options = wrapper.Options;
+                var job = jobFactory.FromOptions(
+                    entity.Id,
+                    entity.Owner == null ? 0 : entity.Owner.Id,
+                    options,
+                    entity.LastRunOutcome);
                 AddJob(job);
             }
-
-            this.jobRepo = jobRepo;
-            this.recordRepo = recordRepo;
-        }
-
-        public void AddJob(Job job)
-        {
-            jobs.Add(job);
-
-            if (job is MultiRunJob mrj)
+            catch (Exception ex)
             {
-                mrj.OnCompleted += SaveRecord;
-                mrj.OnTimerTick += SaveRecord;
-                mrj.OnCompleted += SaveMultiRunJobOptions;
-                mrj.OnTimerTick += SaveMultiRunJobOptions;
-                mrj.OnBotsChanged += SaveMultiRunJobOptions;
+                _logger.LogWarning(ex, "Skipped restoring job {JobId}", entity.Id);
             }
         }
 
-        public void RemoveJob(Job job)
+        _scopeFactory = scopeFactory;
+    }
+
+    public void AddJob(Job job)
+    {
+        _jobs.Add(job);
+        _logger.LogDebug("Added job {JobId} of type {JobType} to JobManagerService", job.Id, job.GetType().Name);
+
+        if (job is MultiRunJob mrj)
         {
-            jobs.Remove(job);
+            mrj.OnStatusChanged += SaveLastRunOutcomeAsync;
+            mrj.OnCompleted += SaveRecord;
+            mrj.OnTimerTick += SaveRecord;
+            mrj.OnCompleted += SaveMultiRunJobOptionsAsync;
+            mrj.OnTimerTick += SaveMultiRunJobOptionsAsync;
+            mrj.OnBotsChanged += SaveMultiRunJobOptionsAsync;
+        }
+        else if (job is ProxyCheckJob pcj)
+        {
+            pcj.OnStatusChanged += SaveLastRunOutcomeAsync;
+        }
+    }
 
-            if (job is MultiRunJob mrj)
-            {
-                try
-                {
-                    mrj.OnCompleted -= SaveRecord;
-                    mrj.OnTimerTick -= SaveRecord;
-                    mrj.OnCompleted -= SaveMultiRunJobOptions;
-                    mrj.OnTimerTick -= SaveMultiRunJobOptions;
-                    mrj.OnBotsChanged -= SaveMultiRunJobOptions;
-                }
-                catch
-                {
+    public void RemoveJob(Job job)
+    {
+        _jobs.Remove(job);
+        UnbindEvents(job);
 
-                }
-            }
+        try
+        {
+            job.Dispose();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed to dispose removed job {JobId}", job.Id);
         }
 
-        public void Clear()
-        {
-            UnbindAllEvents();
-            jobs.Clear();
-        }
+        _logger.LogDebug("Removed job {JobId} of type {JobType} from JobManagerService", job.Id, job.GetType().Name);
+    }
 
-        // Saves the record for a MultiRunJob in the IRecordRepository. Thread safe.
-        private async void SaveRecord(object sender, EventArgs e)
+    public void Clear()
+    {
+        foreach (var job in _jobs.ToList())
         {
-            if (sender is not MultiRunJob job || job.DataPool is not WordlistDataPool pool)
-            {
-                return;
-            }
-
-            await recordSemaphore.WaitAsync();
+            UnbindEvents(job);
 
             try
             {
-                var record = await recordRepo.GetAll()
-                        .FirstOrDefaultAsync(r => r.ConfigId == job.Config.Id && r.WordlistId == pool.Wordlist.Id);
-
-                var checkpoint = job.Status == JobStatus.Idle
-                    ? job.Skip
-                    : job.Skip + job.DataTested;
-
-                if (record == null)
-                {
-                    await recordRepo.Add(new RecordEntity
-                    {
-                        ConfigId = job.Config.Id,
-                        WordlistId = pool.Wordlist.Id,
-                        Checkpoint = checkpoint
-                    });
-                }
-                else
-                {
-                    record.Checkpoint = checkpoint;
-                    await recordRepo.Update(record);
-                }
+                job.Dispose();
             }
             catch
             {
-
-            }
-            finally
-            {
-                recordSemaphore.Release();
+                // ignored
             }
         }
 
-        private async void SaveMultiRunJobOptions(object sender, EventArgs e)
+        _jobs.Clear();
+    }
+
+    // Saves the record for a MultiRunJob in the IRecordRepository. Thread safe.
+    private async void SaveRecord(object? sender, EventArgs e)
+    {
+        using var scope = _scopeFactory.CreateScope();
+        var recordRepo = scope.ServiceProvider.GetRequiredService<IRecordRepository>();
+
+        if (sender is not MultiRunJob job || job.DataPool is not WordlistDataPool pool || job.Config is null)
         {
-            if (sender is not MultiRunJob job)
+            return;
+        }
+
+        await _recordSemaphore.WaitAsync();
+
+        try
+        {
+            var record = await recordRepo.GetAll()
+                    .FirstOrDefaultAsync(r => r.ConfigId == job.Config.Id && r.WordlistId == pool.Wordlist.Id);
+
+            var checkpoint = job.Status == JobStatus.Idle
+                ? MultiRunJobCheckpoint.GetNextSkip(job.Skip, job.DataTested, pool.Size)
+                : job.Skip + job.DataTested;
+
+            if (record == null)
             {
+                await recordRepo.AddAsync(new RecordEntity
+                {
+                    ConfigId = job.Config.Id,
+                    WordlistId = pool.Wordlist.Id,
+                    Checkpoint = checkpoint
+                });
+            }
+            else
+            {
+                record.Checkpoint = checkpoint;
+                await recordRepo.UpdateAsync(record);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed to save record for multirun job {JobId}", job.Id);
+        }
+        finally
+        {
+            _recordSemaphore.Release();
+        }
+    }
+
+    private async void SaveMultiRunJobOptionsAsync(object? sender, EventArgs e)
+    {
+        if (sender is not MultiRunJob job)
+        {
+            return;
+        }
+
+        await SaveMultiRunJobOptionsAsync(job);
+    }
+
+    private async void SaveLastRunOutcomeAsync(object? sender, JobStatus status)
+    {
+        if (sender is not Job job || status != JobStatus.Idle)
+        {
+            return;
+        }
+
+        using var scope = _scopeFactory.CreateScope();
+        var jobRepo = scope.ServiceProvider.GetRequiredService<IJobRepository>();
+
+        await _jobSemaphore.WaitAsync();
+
+        try
+        {
+            var entity = await jobRepo.GetAsync(job.Id);
+
+            if (entity == null)
+            {
+                _logger.LogDebug("Skipped last run outcome save for job {JobId} because the entity was null", job.Id);
                 return;
             }
 
-            await SaveMultiRunJobOptions(job);
+            entity.LastRunOutcome = job.LastRunOutcome;
+            await jobRepo.UpdateAsync(entity);
         }
-
-        // Saves the options for a MultiRunJob in the IJobRepository. Thread safe.
-        public async Task SaveMultiRunJobOptions(MultiRunJob job)
+        catch (Exception ex)
         {
-            await jobSemaphore.WaitAsync();
+            _logger.LogDebug(ex, "Failed to save last run outcome for job {JobId}", job.Id);
+        }
+        finally
+        {
+            _jobSemaphore.Release();
+        }
+    }
 
+    // Saves the options for a MultiRunJob in the IJobRepository. Thread safe.
+    public async Task SaveMultiRunJobOptionsAsync(MultiRunJob job)
+    {
+        using var scope = _scopeFactory.CreateScope();
+        var jobRepo = scope.ServiceProvider.GetRequiredService<IJobRepository>();
+
+        await _jobSemaphore.WaitAsync();
+
+        try
+        {
+            var entity = await jobRepo.GetAsync(job.Id);
+
+            if (entity == null || entity.JobOptions == null)
+            {
+                _logger.LogDebug("Skipped job options save for job {JobId} because the entity or job options were null",
+                    job.Id);
+                return;
+            }
+
+            // Deserialize and unwrap the job options
+            var settings = new JsonSerializerSettings { TypeNameHandling = TypeNameHandling.Auto };
+            var wrapper = JsonConvert.DeserializeObject<JobOptionsWrapper>(entity.JobOptions, settings);
+            if (wrapper?.Options is not MultiRunJobOptions options)
+            {
+                _logger.LogDebug("Skipped job options save for job {JobId} because deserialization failed", job.Id);
+                return;
+            }
+
+            // Check if it's valid
+            if (string.IsNullOrEmpty(options.ConfigId))
+            {
+                _logger.LogDebug("Skipped job options save for job {JobId} because ConfigId was null", job.Id);
+                return;
+            }
+
+            if (options.DataPool is WordlistDataPoolOptions x && x.WordlistId == -1)
+            {
+                _logger.LogDebug("Skipped job options save for job {JobId} because WordlistId was -1", job.Id);
+                return;
+            }
+
+            // Update the skip (if not idle, also add the currently tested ones) and the bots
+            options.Skip = job.Status == JobStatus.Idle
+                ? MultiRunJobCheckpoint.GetNextSkip(job.Skip, job.DataTested, job.DataPool?.Size ?? 0)
+                : job.Skip + job.DataTested;
+
+            options.Bots = job.Bots;
+            options.CustomInputsAnswers = CustomInputAnswerHelper.FilterAnswers(job.Config, job.CustomInputsAnswers);
+
+            // Wrap and serialize again
+            var newWrapper = new JobOptionsWrapper { Options = options };
+            entity.JobOptions = JsonConvert.SerializeObject(newWrapper, settings);
+            entity.LastRunOutcome = job.LastRunOutcome;
+
+            // Update the job
+            await jobRepo.UpdateAsync(entity);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed to save multirun job options for job {JobId}", job.Id);
+        }
+        finally
+        {
+            _jobSemaphore.Release();
+        }
+    }
+
+    private void UnbindEvents(Job job)
+    {
+        if (job is MultiRunJob mrj)
+        {
             try
             {
-                var entity = await jobRepo.Get(job.Id);
-
-                if (entity == null || entity.JobOptions == null)
-                {
-                    Console.WriteLine("Skipped job options save because Job (or JobOptions) was null");
-                    return;
-                }
-
-                // Deserialize and unwrap the job options
-                var settings = new JsonSerializerSettings { TypeNameHandling = TypeNameHandling.Auto };
-                var wrapper = JsonConvert.DeserializeObject<JobOptionsWrapper>(entity.JobOptions, settings);
-                var options = (MultiRunJobOptions)wrapper.Options;
-
-                // Check if it's valid
-                if (string.IsNullOrEmpty(options.ConfigId))
-                {
-                    Console.WriteLine("Skipped job options save because ConfigId was null");
-                    return;
-                }
-
-                if (options.DataPool is WordlistDataPoolOptions x && x.WordlistId == -1)
-                {
-                    Console.WriteLine("Skipped job options save because WordlistId was -1");
-                    return;
-                }
-
-                // Update the skip (if not idle, also add the currently tested ones) and the bots
-                options.Skip = job.Status == JobStatus.Idle
-                    ? job.Skip
-                    : job.Skip + job.DataTested;
-
-                options.Bots = job.Bots;
-
-                // Wrap and serialize again
-                var newWrapper = new JobOptionsWrapper { Options = options };
-                entity.JobOptions = JsonConvert.SerializeObject(newWrapper, settings);
-
-                // Update the job
-                await jobRepo.Update(entity);
+                mrj.OnStatusChanged -= SaveLastRunOutcomeAsync;
+                mrj.OnCompleted -= SaveRecord;
+                mrj.OnTimerTick -= SaveRecord;
+                mrj.OnCompleted -= SaveMultiRunJobOptionsAsync;
+                mrj.OnTimerTick -= SaveMultiRunJobOptionsAsync;
+                mrj.OnBotsChanged -= SaveMultiRunJobOptionsAsync;
             }
-            catch
+            catch (Exception ex)
             {
-
-            }
-            finally
-            {
-                jobSemaphore.Release();
+                _logger.LogDebug(ex, "Failed to unbind events for job {JobId}", mrj.Id);
             }
         }
-
-        private void UnbindAllEvents()
+        else if (job is ProxyCheckJob pcj)
         {
-            foreach (var job in jobs)
+            try
             {
-                if (job is MultiRunJob mrj)
-                {
-                    try
-                    {
-                        mrj.OnCompleted -= SaveRecord;
-                        mrj.OnTimerTick -= SaveRecord;
-                        mrj.OnCompleted -= SaveMultiRunJobOptions;
-                        mrj.OnTimerTick -= SaveMultiRunJobOptions;
-                        mrj.OnBotsChanged -= SaveMultiRunJobOptions;
-                    }
-                    catch
-                    {
-
-                    }
-                }
+                pcj.OnStatusChanged -= SaveLastRunOutcomeAsync;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Failed to unbind events for job {JobId}", pcj.Id);
             }
         }
-
-        public void Dispose() => UnbindAllEvents();
+    }
+    public void Dispose()
+    {
+        Clear();
+        _jobSemaphore.Dispose();
+        _recordSemaphore.Dispose();
     }
 }

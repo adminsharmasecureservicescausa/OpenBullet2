@@ -1,4 +1,5 @@
-﻿using Newtonsoft.Json;
+using Newtonsoft.Json;
+using Microsoft.Extensions.Logging;
 using RuriLib.Functions.Crypto;
 using RuriLib.Models.Jobs.Monitor;
 using System;
@@ -8,92 +9,104 @@ using System.Linq;
 using System.Text;
 using System.Threading;
 
-namespace OpenBullet2.Core.Services
+namespace OpenBullet2.Core.Services;
+
+/// <summary>
+/// Monitors jobs, checks defined triggers every second and executes the corresponding actions.
+/// </summary>
+public class JobMonitorService : IDisposable
 {
     /// <summary>
-    /// Monitors jobs, checks defined triggers every second and executes the corresponding actions.
+    /// The list of triggered actions that can be executed by the job monitor.
     /// </summary>
-    public class JobMonitorService : IDisposable
+    public List<TriggeredAction> TriggeredActions { get; set; } = [];
+
+    private readonly Timer timer;
+    private readonly Timer? saveTimer;
+    private readonly JobManagerService jobManager;
+    private readonly TriggeredActionExecutor triggeredActionExecutor;
+    private readonly ILogger<JobMonitorService> logger;
+    private readonly string fileName;
+    private readonly JsonSerializerSettings jsonSettings = new()
     {
-        /// <summary>
-        /// The list of triggered actions that can be executed by the job monitor.
-        /// </summary>
-        public List<TriggeredAction> TriggeredActions { get; set; } = new List<TriggeredAction>();
+        TypeNameHandling = TypeNameHandling.Auto,
+        Formatting = Formatting.Indented
+    };
+    private byte[] lastSavedHash = [];
 
-        private readonly Timer timer;
-        private readonly Timer saveTimer;
-        private readonly JobManagerService jobManager;
-        private readonly string fileName = "UserData/triggeredActions.json";
-        private readonly JsonSerializerSettings jsonSettings = new JsonSerializerSettings
-        {
-            TypeNameHandling = TypeNameHandling.Auto,
-            Formatting = Formatting.Indented
-        };
-        private byte[] lastSavedHash = Array.Empty<byte>();
+    public JobMonitorService(JobManagerService jobManager,
+        TriggeredActionExecutor triggeredActionExecutor,
+        ILogger<JobMonitorService> logger,
+        string fileName = "UserData/triggeredActions.json", bool autoSave = true)
+    {
+        this.jobManager = jobManager;
+        this.triggeredActionExecutor = triggeredActionExecutor;
+        this.logger = logger;
+        this.fileName = fileName;
+        RestoreTriggeredActions();
 
-        public JobMonitorService(JobManagerService jobManager)
+        timer = new Timer(new TimerCallback(_ => CheckAndExecute()), null, 1000, 1000);
+
+        if (autoSave)
         {
-            this.jobManager = jobManager;
-            RestoreTriggeredActions();
-            timer = new Timer(new TimerCallback(_ => CheckAndExecute()), null, 1000, 1000);
             saveTimer = new Timer(new TimerCallback(_ => SaveStateIfChanged()), null, 5000, 5000);
         }
+    }
 
-        private void CheckAndExecute()
+    private void CheckAndExecute()
+    {
+        for (var i = 0; i < TriggeredActions.Count; i++)
         {
-            for (var i = 0; i < TriggeredActions.Count; i++)
+            var action = TriggeredActions[i];
+
+            if (action.IsActive && !action.IsExecuting && (action.IsRepeatable || action.Executions == 0))
             {
-                var action = TriggeredActions[i];
-                
-                if (action.IsActive && !action.IsExecuting && (action.IsRepeatable || action.Executions == 0))
-                {
-                    action.CheckAndExecute(jobManager.Jobs).ConfigureAwait(false);
-                }
+                _ = triggeredActionExecutor.CheckAndExecuteAsync(action, jobManager.Jobs);
             }
         }
+    }
 
-        private void RestoreTriggeredActions()
+    private void RestoreTriggeredActions()
+    {
+        if (!File.Exists(fileName))
         {
-            if (!File.Exists(fileName))
-            {
-                return;
-            }
+            return;
+        }
 
+        try
+        {
+            var json = File.ReadAllText(fileName);
+            TriggeredActions = JsonConvert.DeserializeObject<TriggeredAction[]>(json, jsonSettings)?.ToList() ?? [];
+        }
+        catch
+        {
+            logger.LogWarning("Failed to deserialize triggered actions from {FileName}, recreating them", fileName);
+        }
+    }
+
+    public void SaveStateIfChanged()
+    {
+        var json = JsonConvert.SerializeObject(TriggeredActions.ToArray(), jsonSettings);
+        var hash = Crypto.MD5(Encoding.UTF8.GetBytes(json));
+
+        if (hash != lastSavedHash)
+        {
             try
             {
-                var json = File.ReadAllText(fileName);
-                TriggeredActions = JsonConvert.DeserializeObject<TriggeredAction[]>(json, jsonSettings).ToList();
+                File.WriteAllText(fileName, json);
+                lastSavedHash = hash;
             }
             catch
             {
-                Console.WriteLine("Failed to deserialize triggered actions from json, recreating them");
+                logger.LogDebug("Could not save triggered actions to {FileName}, the file might be in use", fileName);
             }
         }
+    }
 
-        private void SaveStateIfChanged()
-        {
-            var json = JsonConvert.SerializeObject(TriggeredActions.ToArray(), jsonSettings);
-            var hash = Crypto.MD5(Encoding.UTF8.GetBytes(json));
-
-            if (hash != lastSavedHash)
-            {
-                try
-                {
-                    File.WriteAllText(fileName, json);
-                    lastSavedHash = hash;
-                }
-                catch
-                {
-                    // File probably in use
-                }
-            }
-        }
-
-        public void Dispose()
-        {
-            timer?.Dispose();
-            saveTimer?.Dispose();
-            GC.SuppressFinalize(this);
-        }
+    public void Dispose()
+    {
+        timer?.Dispose();
+        saveTimer?.Dispose();
+        GC.SuppressFinalize(this);
     }
 }
