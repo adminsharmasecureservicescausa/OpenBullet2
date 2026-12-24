@@ -1,38 +1,37 @@
-﻿using OpenBullet2.Core.Models.Proxies;
+using OpenBullet2.Core.Models.Proxies;
 using OpenBullet2.Core.Models.Proxies.Sources;
 using RuriLib.Models.Proxies;
 using RuriLib.Models.Proxies.ProxySources;
 using System;
 using System.Threading.Tasks;
 
-namespace OpenBullet2.Core.Services
+namespace OpenBullet2.Core.Services;
+
+/// <summary>
+/// Factory that creates a <see cref="ProxySource"/> from a <see cref="ProxySourceOptions"/> object.
+/// </summary>
+public class ProxySourceFactoryService
 {
-    /// <summary>
-    /// Factory that creates a <see cref="ProxySource"/> from a <see cref="ProxySourceOptions"/> object.
-    /// </summary>
-    public class ProxySourceFactoryService
+    private readonly ProxyReloadService _reloadService;
+
+    public ProxySourceFactoryService(ProxyReloadService reloadService)
     {
-        private readonly ProxyReloadService reloadService;
+        _reloadService = reloadService;
+    }
 
-        public ProxySourceFactoryService(ProxyReloadService reloadService)
+    /// <summary>
+    /// Creates a <see cref="ProxySource"/> from a <see cref="ProxySourceOptions"/> object.
+    /// </summary>
+    public Task<ProxySource> FromOptions(ProxySourceOptions options)
+    {
+        ProxySource source = options switch
         {
-            this.reloadService = reloadService;
-        }
+            RemoteProxySourceOptions x => new RemoteProxySource(x.Url) { DefaultType = x.DefaultType },
+            FileProxySourceOptions x => new FileProxySource(x.FileName) { DefaultType = x.DefaultType },
+            GroupProxySourceOptions x => new GroupProxySource(x.GroupId, _reloadService),
+            _ => throw new NotImplementedException()
+        };
 
-        /// <summary>
-        /// Creates a <see cref="ProxySource"/> from a <see cref="ProxySourceOptions"/> object.
-        /// </summary>
-        public Task<ProxySource> FromOptions(ProxySourceOptions options)
-        {
-            ProxySource source = options switch
-            {
-                RemoteProxySourceOptions x => new RemoteProxySource(x.Url) { DefaultType = x.DefaultType },
-                FileProxySourceOptions x => new FileProxySource(x.FileName) { DefaultType = x.DefaultType },
-                GroupProxySourceOptions x => new GroupProxySource(x.GroupId, reloadService),
-                _ => throw new NotImplementedException()
-            };
-
-            return Task.FromResult(source);
-        }
+        return Task.FromResult(source);
     }
 }

@@ -1,142 +1,138 @@
-﻿using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore;
 using OpenBullet2.Core.Entities;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
-namespace OpenBullet2.Core.Repositories
+namespace OpenBullet2.Core.Repositories;
+
+/// <summary>
+/// Stores data to a database.
+/// </summary>
+/// <typeparam name="T">The type of data to store</typeparam>
+public class DbRepository<T>(ApplicationDbContext context) : IRepository<T> where T : Entity
 {
-    /// <summary>
-    /// Stores data to a database.
-    /// </summary>
-    /// <typeparam name="T">The type of data to store</typeparam>
-    public class DbRepository<T> : IRepository<T> where T : Entity
+    protected readonly ApplicationDbContext context = context;
+    private readonly SemaphoreSlim _semaphore = new(1, 1);
+
+    /// <inheritdoc/>
+    public virtual async Task AddAsync(T entity, CancellationToken cancellationToken = default)
     {
-        protected readonly ApplicationDbContext context;
-        private readonly SemaphoreSlim semaphore = new(1, 1);
+        await _semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
 
-        public DbRepository(ApplicationDbContext context)
+        try
         {
-            this.context = context;
+            context.Add(entity);
+            await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
         }
-
-        /// <inheritdoc/>
-        public async virtual Task Add(T entity)
+        finally
         {
-            await semaphore.WaitAsync();
-            
-            try
-            {
-                context.Add(entity);
-                await context.SaveChangesAsync();
-            }
-            finally
-            {
-                semaphore.Release();
-            }
+            _semaphore.Release();
         }
-
-        /// <inheritdoc/>
-        public async virtual Task Add(IEnumerable<T> entities)
-        {
-            await semaphore.WaitAsync();
-
-            try
-            {
-                context.AddRange(entities);
-                await context.SaveChangesAsync();
-            }
-            finally
-            {
-                semaphore.Release();
-            }
-        }
-
-        /// <inheritdoc/>
-        public async virtual Task Delete(T entity)
-        {
-            await semaphore.WaitAsync();
-
-            try
-            {
-                context.Remove(entity);
-                await context.SaveChangesAsync();
-            }
-            finally
-            {
-                semaphore.Release();
-            }
-        }
-
-        /// <inheritdoc/>
-        public async virtual Task Delete(IEnumerable<T> entities)
-        {
-            await semaphore.WaitAsync();
-
-            try
-            {
-                context.RemoveRange(entities);
-                await context.SaveChangesAsync();
-            }
-            finally
-            {
-                semaphore.Release();
-            }
-        }
-
-        /// <inheritdoc/>
-        public async virtual Task<T> Get(int id)
-        {
-            await semaphore.WaitAsync();
-
-            try
-            {
-                return await GetAll().FirstOrDefaultAsync(e => e.Id == id);
-            }
-            finally
-            {
-                semaphore.Release();
-            }
-        }
-
-        /// <inheritdoc/>
-        public virtual IQueryable<T> GetAll()
-            => context.Set<T>();
-
-        /// <inheritdoc/>
-        public async virtual Task Update(T entity)
-        {
-            await semaphore.WaitAsync();
-
-            try
-            {
-                context.Update(entity);
-                await context.SaveChangesAsync();
-            }
-            finally
-            {
-                semaphore.Release();
-            }
-        }
-
-        /// <inheritdoc/>
-        public async virtual Task Update(IEnumerable<T> entities)
-        {
-            await semaphore.WaitAsync();
-
-            try
-            {
-                context.UpdateRange(entities);
-                await context.SaveChangesAsync();
-            }
-            finally
-            {
-                semaphore.Release();
-            }
-        }
-
-        /// <inheritdoc/>
-        public void Attach<TEntity>(TEntity entity) where TEntity : Entity => context.Attach(entity);
     }
+
+    /// <inheritdoc/>
+    public virtual async Task AddAsync(IEnumerable<T> entities, CancellationToken cancellationToken = default)
+    {
+        await _semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            context.AddRange(entities);
+            await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _semaphore.Release();
+        }
+    }
+
+    /// <inheritdoc/>
+    public virtual async Task DeleteAsync(T entity, CancellationToken cancellationToken = default)
+    {
+        await _semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            context.Remove(entity);
+            await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _semaphore.Release();
+        }
+    }
+
+    /// <inheritdoc/>
+    public virtual async Task DeleteAsync(IEnumerable<T> entities, CancellationToken cancellationToken = default)
+    {
+        await _semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            context.RemoveRange(entities);
+            await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _semaphore.Release();
+        }
+    }
+
+    /// <inheritdoc/>
+    public virtual async Task<T> GetAsync(int id, CancellationToken cancellationToken = default)
+    {
+        await _semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            return (await GetAll()
+                .FirstOrDefaultAsync(e => e.Id == id, cancellationToken)
+                .ConfigureAwait(false))!;
+        }
+        finally
+        {
+            _semaphore.Release();
+        }
+    }
+
+    /// <inheritdoc/>
+    public virtual IQueryable<T> GetAll()
+        => context.Set<T>();
+
+    /// <inheritdoc/>
+    public virtual async Task UpdateAsync(T entity, CancellationToken cancellationToken = default)
+    {
+        await _semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            context.Update(entity);
+            await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _semaphore.Release();
+        }
+    }
+
+    /// <inheritdoc/>
+    public virtual async Task UpdateAsync(IEnumerable<T> entities, CancellationToken cancellationToken = default)
+    {
+        await _semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            context.UpdateRange(entities);
+            await context.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _semaphore.Release();
+        }
+    }
+
+    /// <inheritdoc/>
+    public void Attach<TEntity>(TEntity entity) where TEntity : Entity => context.Attach(entity);
 }
