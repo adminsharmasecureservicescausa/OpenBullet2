@@ -1,13 +1,6 @@
 name: Release RuriLib.Http
 
-on:
-  workflow_dispatch:
-    inputs:
-      version:
-        description: Version to release. Must match RuriLib.Http.csproj.
-        required: true
-        type: string
-
+on: workflow_dispatch
 permissions:
   contents: read
 
