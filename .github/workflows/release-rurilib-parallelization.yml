@@ -1,13 +1,6 @@
 name: Release RuriLib.Parallelization
 
-on:
-  workflow_dispatch:
-    inputs:
-      version:
-        description: Version to release. Must match RuriLib.Parallelization.csproj.
-        required: true
-        type: string
-
+on: workflow_dispatch
 permissions:
   contents: read
 
